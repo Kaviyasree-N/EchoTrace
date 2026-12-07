@@ -12,6 +12,7 @@ interface SettingsModalProps {
   onClose: () => void;
   onSettingsSaved: (newSettings: AppSettings) => void;
   currentRoom: string;
+  apiFetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 }
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -31,13 +32,18 @@ export default function SettingsModal({
   onClose,
   onSettingsSaved,
   currentRoom,
+  apiFetch = fetch,
 }: SettingsModalProps) {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<'sound' | 'events' | 'activities' | 'alerts'>('sound');
+  const [activeTab, setActiveTab] = useState<'sound' | 'events' | 'activities' | 'alerts' | 'account'>('sound');
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [passwordUpdating, setPasswordUpdating] = useState(false);
   const [notificationPermission, setNotificationPermission] = useState<NotificationPermissionState>(
     getNotificationPermissionStatus()
   );
@@ -49,6 +55,9 @@ export default function SettingsModal({
       setErrorMsg(null);
       setSuccessMsg(null);
       setTestFeedback(null);
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmNewPassword('');
       return;
     }
 
@@ -56,7 +65,7 @@ export default function SettingsModal({
     setIsLoading(true);
     setErrorMsg(null);
 
-    fetch('/api/settings')
+    apiFetch('/api/settings')
       .then((res) => {
         if (!res.ok) throw new Error(`Server returned ${res.status}`);
         return res.json();
@@ -175,7 +184,7 @@ export default function SettingsModal({
     };
 
     try {
-      const res = await fetch('/api/settings', {
+      const res = await apiFetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -355,6 +364,7 @@ export default function SettingsModal({
             { id: 'events', label: '⏱️ Event Processing' },
             { id: 'activities', label: '🧠 Activity Intelligence' },
             { id: 'alerts', label: '🚨 Caregiver Alerts' },
+            { id: 'account', label: '🔑 Account' },
           ].map((tab) => (
             <button
               key={tab.id}
@@ -365,8 +375,8 @@ export default function SettingsModal({
                 borderBottom: activeTab === tab.id ? '2px solid #58a6ff' : '2px solid transparent',
                 color: activeTab === tab.id ? '#ffffff' : '#8b949e',
                 fontWeight: activeTab === tab.id ? 600 : 500,
-                fontSize: '0.82rem',
-                padding: '12px 14px',
+                fontSize: '0.8rem',
+                padding: '12px 10px',
                 cursor: 'pointer',
                 transition: 'all 0.15s ease',
               }}
@@ -1024,6 +1034,123 @@ export default function SettingsModal({
                         {testFeedback}
                       </span>
                     )}
+                  </div>
+                </div>
+              )}
+
+              {/* Tab 5: Account Security */}
+              {activeTab === 'account' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                  <div
+                    style={{
+                      backgroundColor: '#1c2128',
+                      border: '1px solid #30363d',
+                      borderRadius: '8px',
+                      padding: '16px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '12px',
+                    }}
+                  >
+                    <div style={{ fontWeight: 600, fontSize: '0.92rem', color: '#ffffff' }}>
+                      Update Caregiver Password
+                    </div>
+                    <div style={{ fontSize: '0.78rem', color: '#8b949e' }}>
+                      Verify your current password to set a new password (minimum 8 characters).
+                    </div>
+                    <input
+                      type="password"
+                      placeholder="Current password"
+                      value={currentPassword}
+                      onChange={(e) => setCurrentPassword(e.target.value)}
+                      style={{
+                        backgroundColor: '#0d1117',
+                        border: '1px solid #30363d',
+                        borderRadius: '6px',
+                        padding: '8px 12px',
+                        color: '#e6edf3',
+                        fontSize: '0.85rem',
+                      }}
+                    />
+                    <input
+                      type="password"
+                      placeholder="New password (min 8 characters)"
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      style={{
+                        backgroundColor: '#0d1117',
+                        border: '1px solid #30363d',
+                        borderRadius: '6px',
+                        padding: '8px 12px',
+                        color: '#e6edf3',
+                        fontSize: '0.85rem',
+                      }}
+                    />
+                    <input
+                      type="password"
+                      placeholder="Confirm new password"
+                      value={confirmNewPassword}
+                      onChange={(e) => setConfirmNewPassword(e.target.value)}
+                      style={{
+                        backgroundColor: '#0d1117',
+                        border: '1px solid #30363d',
+                        borderRadius: '6px',
+                        padding: '8px 12px',
+                        color: '#e6edf3',
+                        fontSize: '0.85rem',
+                      }}
+                    />
+                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                      <button
+                        type="button"
+                        disabled={passwordUpdating}
+                        onClick={async () => {
+                          setErrorMsg(null);
+                          setSuccessMsg(null);
+                          if (newPassword.length < 8) {
+                            setErrorMsg('New password must be at least 8 characters long.');
+                            return;
+                          }
+                          if (newPassword !== confirmNewPassword) {
+                            setErrorMsg('New passwords do not match.');
+                            return;
+                          }
+                          setPasswordUpdating(true);
+                          try {
+                            const res = await apiFetch('/api/auth/change-password', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ currentPassword, newPassword }),
+                            });
+                            const data = await res.json().catch(() => ({}));
+                            if (!res.ok) {
+                              setErrorMsg(data.error || 'Could not update password.');
+                            } else {
+                              setSuccessMsg('✓ Password updated successfully.');
+                              setCurrentPassword('');
+                              setNewPassword('');
+                              setConfirmNewPassword('');
+                            }
+                          } catch {
+                            setErrorMsg('Network error updating password.');
+                          } finally {
+                            setPasswordUpdating(false);
+                          }
+                        }}
+                        style={{
+                          backgroundColor: '#21262d',
+                          color: '#58a6ff',
+                          border: '1px solid #30363d',
+                          borderRadius: '6px',
+                          padding: '7px 14px',
+                          fontSize: '0.82rem',
+                          fontWeight: 600,
+                          cursor: passwordUpdating ? 'wait' : 'pointer',
+                        }}
+                      >
+                        {passwordUpdating ? 'Updating…' : 'Update Password'}
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}

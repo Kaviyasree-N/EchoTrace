@@ -5,28 +5,71 @@ import { fileURLToPath } from 'url';
 import { spawn, ChildProcess } from 'child_process';
 import http from 'http';
 
-import { getDb, type DbEvent } from './server/database/db.ts';
-import { seedDatabaseIfEmpty } from './server/database/seed.ts';
+import { ROOMS, getSoundCategory } from './src/config.ts';
+import {
+  getDb,
+  getEffectiveSetting,
+  getUserSettingsMap,
+  setUserSetting,
+  type DbEvent,
+} from './server/database/db.ts';
+import { ensureDefaultUserRooms, seedDatabaseIfEmpty, seedUserWorkspace } from './server/database/seed.ts';
+import {
+  changeCaregiverPassword,
+  loginCaregiver,
+  requireAuth,
+  signupCaregiver,
+  type AuthenticatedRequest,
+} from './server/services/authService.ts';
 import { processSoundDetection, validateAndSanitizeSessionId } from './server/services/eventProcessor.ts';
-import { getAlerts, acknowledgeAlert, acknowledgeAllAlerts, getUnacknowledgedAlertCount } from './server/services/alertManager.ts';
+import {
+  acknowledgeAlert,
+  acknowledgeAllAlerts,
+  getAlerts,
+  getUnacknowledgedAlertCount,
+  resolveAlert,
+} from './server/services/alertManager.ts';
 import { getActivities } from './server/services/activityEngine.ts';
-import { getDashboardInsights, generateCsvReport } from './server/services/reportGenerator.ts';
+import { generateCsvReport, getDashboardInsights, getPeriodReport } from './server/services/reportGenerator.ts';
 import { classifyWaveform, decodeBase64ToSamples } from './server/services/acousticClassifier.ts';
+import {
+  analyzeUploadedAudio,
+  deleteAudioAnalysis,
+  getAudioAnalysisById,
+  listAudioAnalyses,
+} from './server/services/audioAnalyzer.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = 3000;
-const HOST = '0.0.0.0';
+const PORT = Number(process.env.PORT) || 3000;
+const HOST = process.env.HOST || '0.0.0.0';
 const AI_SERVICE_PORT = 5000;
 const AI_SERVICE_HOST = '127.0.0.1';
 
-app.use(cors());
-app.use(express.json({ limit: '10mb' }));
-app.use(express.raw({ type: 'audio/*', limit: '10mb' }));
+// Restrict CORS to explicit local/same-origin origins rather than wildcard '*' on authenticated APIs
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      if (!origin) return callback(null, true);
+      if (
+        origin.startsWith('http://localhost:') ||
+        origin.startsWith('http://127.0.0.1:') ||
+        origin.startsWith('https://localhost:')
+      ) {
+        return callback(null, true);
+      }
+      return callback(null, false);
+    },
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
+  })
+);
+app.use(express.json({ limit: '32mb' }));
+app.use(express.raw({ type: 'audio/*', limit: '26mb' }));
 
-// Initialize persistent SQLite database & seed if empty
+// Initialize persistent SQLite database
 const db = getDb();
 seedDatabaseIfEmpty();
 
@@ -40,9 +83,9 @@ function startPythonAiService() {
     console.log(`[EchoTrace] Launching Python YAMNet AI Service: ${aiScript}`);
 
     aiServiceProcess = spawn(process.env.PYTHON || 'python3', [aiScript], {
-  cwd: process.cwd(),
-  stdio: ['ignore', 'pipe', 'pipe'],
-});
+      cwd: process.cwd(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
 
     aiServiceProcess.stdout?.on('data', (data) => {
       const msg = data.toString().trim();
@@ -67,14 +110,12 @@ function startPythonAiService() {
 
 startPythonAiService();
 
-// Clean up child process on exit
 process.on('exit', () => {
   if (aiServiceProcess) {
     aiServiceProcess.kill();
   }
 });
 
-// Helper to query Python AI service
 function callAiService(pathname: string, method: string = 'GET', data?: unknown): Promise<any> {
   return new Promise((resolve, reject) => {
     const postData = data ? (typeof data === 'string' ? data : JSON.stringify(data)) : null;
@@ -116,10 +157,68 @@ function callAiService(pathname: string, method: string = 'GET', data?: unknown)
   });
 }
 
-// ── REST API ROUTES ──────────────────────────────────────────────────────────
+// ── PUBLIC HEALTH & AUTH ROUTES ───────────────────────────────────────────────
 
-// 1. AI Service Status & Health
-app.get('/api/ai/status', async (_req, res) => {
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, service: 'EchoTrace', aiRunning: isAiServiceRunning });
+});
+
+app.post('/api/auth/signup', async (req, res) => {
+  try {
+    const { name, email, password } = req.body || {};
+    const result = await signupCaregiver(name, email, password);
+    if (!result.ok) {
+      return res.status(result.status).json({ error: result.error });
+    }
+    return res.status(201).json({
+      user: result.user,
+      token: result.token,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: 'Account creation failed.', details: err.message });
+  }
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const { email, password } = req.body || {};
+    const result = await loginCaregiver(email, password);
+    if (!result.ok) {
+      return res.status(result.status).json({ error: result.error });
+    }
+    return res.json({
+      user: result.user,
+      token: result.token,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: 'Login failed.', details: err.message });
+  }
+});
+
+app.post('/api/auth/logout', (_req, res) => {
+  res.json({ success: true, message: 'Signed out cleanly.' });
+});
+
+app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
+  res.json({ user: req.user });
+});
+
+app.post('/api/auth/change-password', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const { currentPassword, newPassword } = req.body || {};
+    const result = await changeCaregiverPassword(req.user!.id, currentPassword, newPassword);
+    if (!result.ok) {
+      return res.status(result.status).json({ error: result.error });
+    }
+    return res.json({ success: true, message: 'Password updated successfully.' });
+  } catch (err: any) {
+    return res.status(500).json({ error: 'Password update failed.', details: err.message });
+  }
+});
+
+// ── PROTECTED AI, TELEMETRY & CAREGIVER ROUTES ────────────────────────────────
+
+app.get('/api/ai/status', requireAuth, async (_req, res) => {
   try {
     const health = await callAiService('/health', 'GET');
     const isReady = Boolean(health && health.status === 'ready' && health.is_neural_network);
@@ -127,10 +226,11 @@ app.get('/api/ai/status', async (_req, res) => {
 
     res.json({
       ready: isReady,
-      model: isReady ? 'YAMNet' : (health?.model || 'Acoustic-Spectral-Fallback'),
+      model: isReady ? 'YAMNet' : health?.model || 'Acoustic-Spectral-Fallback',
       status: health?.status || (isReady ? 'ready' : 'fallback'),
       is_neural_network: Boolean(health?.is_neural_network),
-      inference_engine: health?.inference_engine || (isReady ? 'yamnet_neural_network' : 'acoustic_spectral_fallback'),
+      inference_engine:
+        health?.inference_engine || (isReady ? 'yamnet_neural_network' : 'acoustic_spectral_fallback'),
       classes_count: health?.classes_count || 521,
       details: health,
     });
@@ -147,8 +247,8 @@ app.get('/api/ai/status', async (_req, res) => {
   }
 });
 
-// 2. Audio Classification Gateway
-app.post('/api/ai/classify', async (req, res) => {
+app.post('/api/ai/classify', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const userId = req.user!.id;
   const {
     samples,
     audio_base64,
@@ -158,20 +258,20 @@ app.post('/api/ai/classify', async (req, res) => {
     clientSessionId,
     client_session_id,
     session_id,
-  } = req.body;
+  } = req.body || {};
+
   const targetRoom = room || 'Living Room';
   const validatedSessionId = validateAndSanitizeSessionId(
     clientSessionId || client_session_id || session_id
   );
+  // Scope AI temporal state per caregiver user + client session
+  const aiSessionKey = validatedSessionId ? `u${userId}:${validatedSessionId}` : `u${userId}:default`;
 
   try {
-    // Read dynamic confidence_threshold from SQLite settings
-    const thresholdRow = db
-      .prepare(`SELECT setting_value FROM settings WHERE setting_key = 'confidence_threshold'`)
-      .get() as { setting_value: string } | undefined;
-    const configuredThreshold = thresholdRow ? parseFloat(thresholdRow.setting_value) : 0.40;
+    const configuredThreshold = parseFloat(
+      getEffectiveSetting('confidence_threshold', userId) || '0.40'
+    );
 
-    // Forward to Python YAMNet AI Service
     let aiResponse: any = null;
     let aiServiceResponded = false;
     try {
@@ -180,8 +280,8 @@ app.post('/api/ai/classify', async (req, res) => {
         audio_base64,
         sample_rate,
         confidence_threshold: configuredThreshold,
-        clientSessionId: validatedSessionId,
-        client_session_id: validatedSessionId,
+        clientSessionId: aiSessionKey,
+        client_session_id: aiSessionKey,
       });
       if (pyResp && typeof pyResp === 'object' && 'detected' in pyResp) {
         aiResponse = pyResp;
@@ -192,26 +292,28 @@ app.post('/api/ai/classify', async (req, res) => {
       aiServiceResponded = false;
     }
 
-    // Fallback to built-in acoustic classifier ONLY when Python AI service is unavailable/unresponsive
     if (!aiServiceResponded) {
-      const audioSamples: number[] = Array.isArray(samples) && samples.length > 0
-        ? samples
-        : typeof audio_base64 === 'string' && audio_base64.length > 0
-        ? decodeBase64ToSamples(audio_base64)
-        : [];
+      const audioSamples: number[] =
+        Array.isArray(samples) && samples.length > 0
+          ? samples
+          : typeof audio_base64 === 'string' && audio_base64.length > 0
+          ? decodeBase64ToSamples(audio_base64)
+          : [];
 
       if (audioSamples.length > 0) {
         aiResponse = classifyWaveform(audioSamples, sample_rate, {
-          clientSessionId: validatedSessionId,
+          clientSessionId: aiSessionKey,
           confidenceThreshold: configuredThreshold,
         });
       }
     }
 
     if (aiResponse && aiResponse.detected && aiResponse.sound_class) {
-      // Process sound through intelligent event processor
+      const soundCategory = aiResponse.sound_category || getSoundCategory(aiResponse.sound_class);
       const processResult = processSoundDetection({
+        user_id: userId,
         sound_class: aiResponse.sound_class,
+        sound_category: soundCategory,
         confidence: aiResponse.confidence,
         room: targetRoom,
         duration: aiResponse.duration || 1.0,
@@ -223,13 +325,17 @@ app.post('/api/ai/classify', async (req, res) => {
       return res.json({
         success: true,
         detected: true,
-        prediction: aiResponse,
+        prediction: {
+          ...aiResponse,
+          sound_category: soundCategory,
+          is_uncertain: Boolean(aiResponse.is_uncertain || soundCategory === 'Uncertain'),
+        },
         eventResult: processResult,
         clientSessionId: validatedSessionId,
       });
     }
 
-    res.json({
+    return res.json({
       success: true,
       detected: false,
       message: aiResponse?.message || 'No target sound detected above threshold',
@@ -237,22 +343,86 @@ app.post('/api/ai/classify', async (req, res) => {
       clientSessionId: validatedSessionId,
     });
   } catch (err: any) {
-    res.status(500).json({ error: 'AI classification failed', details: err.message });
+    return res.status(500).json({ error: 'AI classification failed', details: err.message });
   }
 });
 
-// 3. Stats & Dashboard Insights
-app.get('/api/stats', (req, res) => {
+// Audio Upload & Chunked Analysis Routes
+app.post('/api/audio/analyze', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const userId = req.user!.id;
+    const {
+      filename,
+      mimeType,
+      fileSize,
+      durationSec,
+      room,
+      chunks,
+      audio_base64,
+      sampleRate,
+      logToTimeline,
+    } = req.body || {};
+
+    const result = await analyzeUploadedAudio({
+      userId,
+      filename: String(filename || 'uploaded-audio.wav'),
+      mimeType: String(mimeType || 'audio/wav'),
+      fileSize: Number(fileSize || 0),
+      durationSec: durationSec !== undefined ? Number(durationSec) : undefined,
+      room: typeof room === 'string' ? room : 'Living Room',
+      chunks,
+      audio_base64,
+      sampleRate: sampleRate !== undefined ? Number(sampleRate) : 16000,
+      logToTimeline: logToTimeline !== false,
+    });
+
+    if (!result.ok) {
+      return res.status(result.status).json({ error: result.error });
+    }
+
+    return res.status(201).json({ success: true, analysis: result.analysis });
+  } catch (err: any) {
+    return res.status(500).json({ error: 'Audio analysis failed', details: err.message });
+  }
+});
+
+app.get('/api/audio/analyses', requireAuth, (req: AuthenticatedRequest, res) => {
+  const limit = Math.min(Number(req.query.limit) || 30, 100);
+  const analyses = listAudioAnalyses(req.user!.id, limit);
+  res.json(analyses);
+});
+
+app.get('/api/audio/analyses/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  const record = getAudioAnalysisById(id, req.user!.id);
+  if (!record) {
+    return res.status(404).json({ error: `Audio analysis #${id} not found.` });
+  }
+  return res.json(record);
+});
+
+app.delete('/api/audio/analyses/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  const deleted = deleteAudioAnalysis(id, req.user!.id);
+  if (!deleted) {
+    return res.status(404).json({ error: `Audio analysis #${id} not found.` });
+  }
+  return res.json({ success: true });
+});
+
+// Stats & Dashboard Insights (user-isolated)
+app.get('/api/stats', requireAuth, (req: AuthenticatedRequest, res) => {
   const startDate = typeof req.query.startDate === 'string' ? req.query.startDate : undefined;
   const endDate = typeof req.query.endDate === 'string' ? req.query.endDate : undefined;
 
-  const insights = getDashboardInsights(startDate, endDate);
+  const insights = getDashboardInsights(startDate, endDate, req.user!.id);
 
   res.json({
     total: insights.totalAllTime,
     today: insights.totalToday,
     thisWeek: insights.totalThisWeek,
     top_sounds: insights.topSounds.map((s) => ({ sound_class: s.sound_class, n: s.count })),
+    categoryDistribution: insights.categoryDistribution,
     roomDistribution: insights.roomDistribution,
     timeOfDay: insights.timeOfDay,
     alertsSummary: insights.alertsSummary,
@@ -260,28 +430,37 @@ app.get('/api/stats', (req, res) => {
   });
 });
 
-// 4. Events Search & Query
-app.get('/api/events', (req, res) => {
+app.get('/api/reports/summary', requireAuth, (req: AuthenticatedRequest, res) => {
+  const period = req.query.period === 'weekly' ? 'weekly' : 'daily';
+  const summary = getPeriodReport(period, req.user!.id);
+  res.json(summary);
+});
+
+// Events Search & Query (user-isolated + category filter)
+app.get('/api/events', requireAuth, (req: AuthenticatedRequest, res) => {
+  const userId = req.user!.id;
   const query = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
   const roomFilter = typeof req.query.room === 'string' ? req.query.room.trim() : '';
   const sourceFilter = typeof req.query.source === 'string' ? req.query.source.trim() : '';
-  const sessionFilter = typeof req.query.session === 'string'
-    ? req.query.session.trim()
-    : typeof req.query.sessionId === 'string'
-    ? req.query.sessionId.trim()
-    : typeof req.query.clientSessionId === 'string'
-    ? req.query.clientSessionId.trim()
-    : '';
+  const categoryFilter = typeof req.query.category === 'string' ? req.query.category.trim() : '';
+  const sessionFilter =
+    typeof req.query.session === 'string'
+      ? req.query.session.trim()
+      : typeof req.query.sessionId === 'string'
+      ? req.query.sessionId.trim()
+      : typeof req.query.clientSessionId === 'string'
+      ? req.query.clientSessionId.trim()
+      : '';
   const startDate = typeof req.query.startDate === 'string' ? req.query.startDate : '';
   const endDate = typeof req.query.endDate === 'string' ? req.query.endDate : '';
   const limit = Math.min(Number(req.query.limit) || 100, 500);
 
-  let sql = `SELECT * FROM events WHERE 1=1`;
-  const params: any[] = [];
+  let sql = `SELECT * FROM events WHERE user_id = ?`;
+  const params: any[] = [userId];
 
   if (query) {
-    sql += ` AND (LOWER(sound_class) LIKE ? OR LOWER(room) LIKE ?)`;
-    params.push(`%${query}%`, `%${query}%`);
+    sql += ` AND (LOWER(sound_class) LIKE ? OR LOWER(room) LIKE ? OR LOWER(COALESCE(sound_category, '')) LIKE ?)`;
+    params.push(`%${query}%`, `%${query}%`, `%${query}%`);
   }
 
   if (roomFilter && roomFilter !== 'All Rooms') {
@@ -292,6 +471,11 @@ app.get('/api/events', (req, res) => {
   if (sourceFilter && sourceFilter !== 'All') {
     sql += ` AND source = ?`;
     params.push(sourceFilter);
+  }
+
+  if (categoryFilter && categoryFilter !== 'All') {
+    sql += ` AND sound_category = ?`;
+    params.push(categoryFilter);
   }
 
   if (sessionFilter && sessionFilter !== 'All') {
@@ -316,27 +500,30 @@ app.get('/api/events', (req, res) => {
   res.json(rows);
 });
 
-// 4b. Active / Distinct Client Sessions
-app.get('/api/sessions', (_req, res) => {
-  const rows = db.prepare(`
-    SELECT DISTINCT COALESCE(NULLIF(client_session_id, ''), NULLIF(session_id, '')) as session_id,
-           COUNT(*) as event_count,
-           MIN(timestamp) as started_at,
-           MAX(timestamp) as last_seen
-    FROM events
-    WHERE (client_session_id IS NOT NULL AND client_session_id != '')
-       OR (session_id IS NOT NULL AND session_id != '')
-    GROUP BY COALESCE(NULLIF(client_session_id, ''), NULLIF(session_id, ''))
-    ORDER BY last_seen DESC
-    LIMIT 50
-  `).all();
+app.get('/api/sessions', requireAuth, (req: AuthenticatedRequest, res) => {
+  const rows = db
+    .prepare(
+      `SELECT DISTINCT COALESCE(NULLIF(client_session_id, ''), NULLIF(session_id, '')) as session_id,
+              COUNT(*) as event_count,
+              MIN(timestamp) as started_at,
+              MAX(timestamp) as last_seen
+       FROM events
+       WHERE user_id = ?
+         AND ((client_session_id IS NOT NULL AND client_session_id != '')
+          OR (session_id IS NOT NULL AND session_id != ''))
+       GROUP BY COALESCE(NULLIF(client_session_id, ''), NULLIF(session_id, ''))
+       ORDER BY last_seen DESC
+       LIMIT 50`
+    )
+    .all(req.user!.id);
   res.json(rows);
 });
 
-// 5. Insert New Event (with Cooldown, Temporal Smoothing, and Grouping)
-app.post('/api/events', (req, res) => {
+app.post('/api/events', requireAuth, (req: AuthenticatedRequest, res) => {
+  const userId = req.user!.id;
   const {
     sound_class,
+    sound_category,
     confidence,
     room,
     timestamp,
@@ -345,7 +532,7 @@ app.post('/api/events', (req, res) => {
     session_id,
     clientSessionId,
     client_session_id,
-  } = req.body;
+  } = req.body || {};
 
   if (!sound_class) {
     return res.status(400).json({ error: 'sound_class is required' });
@@ -356,32 +543,38 @@ app.post('/api/events', (req, res) => {
   );
 
   const result = processSoundDetection({
+    user_id: userId,
     sound_class: String(sound_class),
+    sound_category: typeof sound_category === 'string' ? sound_category : undefined,
     confidence: Number(confidence) || 0.8,
     room: room || 'Living Room',
     timestamp,
     duration: Number(duration) || 1.0,
-    source: source === 'simulator' ? 'simulator' : 'microphone',
-    session_id: validatedSessionId || (typeof session_id === 'string' && session_id.length <= 128 ? session_id : ''),
+    source: source === 'simulator' ? 'simulator' : source === 'upload' ? 'upload' : 'microphone',
+    session_id:
+      validatedSessionId || (typeof session_id === 'string' && session_id.length <= 128 ? session_id : ''),
     client_session_id: validatedSessionId,
   });
 
   res.status(201).json(result);
 });
 
-// 6. Caregiver Alerts
-app.get('/api/alerts', (req, res) => {
+// Caregiver Alerts (user-isolated + severity/status filtering + resolve)
+app.get('/api/alerts', requireAuth, (req: AuthenticatedRequest, res) => {
+  const userId = req.user!.id;
   const limit = Math.min(Number(req.query.limit) || 50, 100);
   const onlyUnack = req.query.onlyUnacknowledged === 'true';
-  const alerts = getAlerts(limit, onlyUnack);
-  const unackCount = getUnacknowledgedAlertCount();
+  const severity = typeof req.query.severity === 'string' ? req.query.severity : undefined;
+  const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+
+  const alerts = getAlerts(limit, onlyUnack, { userId, severity, status });
+  const unackCount = getUnacknowledgedAlertCount(userId);
   res.json({ alerts, unacknowledgedCount: unackCount });
 });
 
-// Acknowledge single alert
-app.post('/api/alerts/:id/ack', (req, res) => {
+app.post('/api/alerts/:id/ack', requireAuth, (req: AuthenticatedRequest, res) => {
   const id = Number(req.params.id);
-  const success = acknowledgeAlert(id);
+  const success = acknowledgeAlert(id, req.user!.id);
   if (success) {
     res.json({ success: true, message: `Alert #${id} acknowledged` });
   } else {
@@ -389,44 +582,103 @@ app.post('/api/alerts/:id/ack', (req, res) => {
   }
 });
 
-// Acknowledge all unacknowledged alerts
-app.post('/api/alerts/ack-all', (_req, res) => {
-  const count = acknowledgeAllAlerts();
+app.post('/api/alerts/:id/resolve', requireAuth, (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  const success = resolveAlert(id, req.user!.id);
+  if (success) {
+    res.json({ success: true, message: `Alert #${id} resolved` });
+  } else {
+    res.status(404).json({ error: `Alert #${id} not found` });
+  }
+});
+
+app.post('/api/alerts/ack-all', requireAuth, (req: AuthenticatedRequest, res) => {
+  const count = acknowledgeAllAlerts(req.user!.id);
   res.json({ success: true, count, message: `${count} alert(s) acknowledged` });
 });
 
-
-// 7. Interpreted Activities
-app.get('/api/activities', (req, res) => {
+// Interpreted Activities (user-isolated)
+app.get('/api/activities', requireAuth, (req: AuthenticatedRequest, res) => {
   const limit = Math.min(Number(req.query.limit) || 30, 100);
   const roomFilter = typeof req.query.room === 'string' ? req.query.room : undefined;
-  const activities = getActivities(limit, roomFilter);
+  const activities = getActivities(limit, roomFilter, req.user!.id);
   res.json(activities);
 });
 
-// 8. Monitored Rooms
-app.get('/api/rooms', (_req, res) => {
-  const defaultRooms = [
-    'Living Room',
-    'Kitchen',
-    'Bedroom',
-    'Bathroom',
-    'Hallway',
-    'Garden',
-    'Dining Room',
-    'Office',
-  ];
-  const recorded = db.prepare(`SELECT DISTINCT room FROM events ORDER BY room`).all() as Array<{ room: string }>;
-  const allRooms = Array.from(new Set([...defaultRooms, ...recorded.map((r) => r.room)]));
+// Multi-Room Management (user-isolated)
+app.get('/api/rooms', requireAuth, (req: AuthenticatedRequest, res) => {
+  const userId = req.user!.id;
+  ensureDefaultUserRooms(userId);
+  const userRoomRows = db
+    .prepare(`SELECT room_name FROM user_rooms WHERE user_id = ? ORDER BY id ASC`)
+    .all(userId) as Array<{ room_name: string }>;
+  const recorded = db
+    .prepare(`SELECT DISTINCT room FROM events WHERE user_id = ? ORDER BY room`)
+    .all(userId) as Array<{ room: string }>;
+
+  const allRooms = Array.from(
+    new Set([
+      ...(userRoomRows.length > 0 ? userRoomRows.map((r) => r.room_name) : ROOMS),
+      ...recorded.map((r) => r.room),
+    ])
+  );
   res.json(allRooms);
 });
 
-// 9. CSV Report Export
-app.get('/api/reports/csv', (req, res) => {
+app.post('/api/rooms', requireAuth, (req: AuthenticatedRequest, res) => {
+  const userId = req.user!.id;
+  const rawName = typeof req.body?.room_name === 'string' ? req.body.room_name.trim() : '';
+  if (rawName.length < 2 || rawName.length > 40 || !/^[a-zA-Z0-9\s\-']+$/.test(rawName)) {
+    return res.status(400).json({
+      error: 'Room name must be 2–40 characters using letters, numbers, spaces, hyphens, or apostrophes.',
+    });
+  }
+
+  ensureDefaultUserRooms(userId);
+  const now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  db.prepare(`INSERT OR IGNORE INTO user_rooms (user_id, room_name, created_at) VALUES (?, ?, ?)`).run(
+    userId,
+    rawName,
+    now
+  );
+
+  const rooms = db
+    .prepare(`SELECT room_name FROM user_rooms WHERE user_id = ? ORDER BY id ASC`)
+    .all(userId) as Array<{ room_name: string }>;
+  res.status(201).json({ success: true, room: rawName, rooms: rooms.map((r) => r.room_name) });
+});
+
+app.delete('/api/rooms/:name', requireAuth, (req: AuthenticatedRequest, res) => {
+  const userId = req.user!.id;
+  const roomName = decodeURIComponent(req.params.name || '').trim();
+  const countRow = db
+    .prepare(`SELECT COUNT(*) as c FROM user_rooms WHERE user_id = ?`)
+    .get(userId) as { c: number };
+  if (countRow.c <= 1) {
+    return res.status(400).json({ error: 'At least one monitored room must remain.' });
+  }
+
+  const del = db
+    .prepare(`DELETE FROM user_rooms WHERE user_id = ? AND room_name = ?`)
+    .run(userId, roomName);
+  if (del.changes === 0) {
+    return res.status(404).json({ error: `Room "${roomName}" not found.` });
+  }
+
+  const rooms = db
+    .prepare(`SELECT room_name FROM user_rooms WHERE user_id = ? ORDER BY id ASC`)
+    .all(userId) as Array<{ room_name: string }>;
+  res.json({ success: true, rooms: rooms.map((r) => r.room_name) });
+});
+
+// CSV Report Export (user-isolated + category/severity filters)
+app.get('/api/reports/csv', requireAuth, (req: AuthenticatedRequest, res) => {
   const startDate = typeof req.query.startDate === 'string' ? req.query.startDate : undefined;
   const endDate = typeof req.query.endDate === 'string' ? req.query.endDate : undefined;
+  const category = typeof req.query.category === 'string' ? req.query.category : undefined;
+  const severity = typeof req.query.severity === 'string' ? req.query.severity : undefined;
 
-  const csv = generateCsvReport(startDate, endDate);
+  const csv = generateCsvReport(startDate, endDate, req.user!.id, { category, severity });
   const filename = `echotrace-report-${new Date().toISOString().split('T')[0]}.csv`;
 
   res.setHeader('Content-Type', 'text/csv');
@@ -434,8 +686,8 @@ app.get('/api/reports/csv', (req, res) => {
   res.send(csv);
 });
 
-// 10. Clear Database History (Requires Explicit Confirmation)
-app.delete('/api/events', (req, res) => {
+// Clear Database History for Current User (Requires Explicit Confirmation)
+app.delete('/api/events', requireAuth, (req: AuthenticatedRequest, res) => {
   const { confirm } = req.body || {};
   if (!confirm) {
     return res.status(400).json({
@@ -443,17 +695,16 @@ app.delete('/api/events', (req, res) => {
     });
   }
 
-  db.exec(`
-    DELETE FROM alerts;
-    DELETE FROM activities;
-    DELETE FROM events;
-  `);
+  const userId = req.user!.id;
+  db.prepare(`DELETE FROM alerts WHERE user_id = ?`).run(userId);
+  db.prepare(`DELETE FROM activities WHERE user_id = ?`).run(userId);
+  db.prepare(`DELETE FROM events WHERE user_id = ?`).run(userId);
 
-  res.json({ message: 'All event logs, activities, and alerts cleared successfully.' });
+  res.json({ message: 'Your event logs, activities, and alerts cleared successfully.' });
 });
 
-// 11. Reset Sample Data (Requires Explicit Confirmation)
-app.post('/api/reset', (req, res) => {
+// Reset Sample Data for Current User (Requires Explicit Confirmation)
+app.post('/api/reset', requireAuth, (req: AuthenticatedRequest, res) => {
   const { confirm } = req.body || {};
   if (!confirm) {
     return res.status(400).json({
@@ -461,11 +712,11 @@ app.post('/api/reset', (req, res) => {
     });
   }
 
-  seedDatabaseIfEmpty(true);
-  res.json({ message: 'Sample database reset with fresh activity and alert records.' });
+  seedUserWorkspace(req.user!.id, true);
+  res.json({ message: 'Sample workspace reset with fresh activity and alert records.' });
 });
 
-// 12. Settings
+// Settings validation & per-user persistence
 function validateSetting(key: string, value: unknown): { valid: boolean; normalizedValue: string; error?: string } {
   const strVal = String(value).trim();
   switch (key) {
@@ -521,26 +772,12 @@ function validateSetting(key: string, value: unknown): { valid: boolean; normali
   }
 }
 
-// 12. Settings Endpoints
-app.get('/api/settings', (_req, res) => {
-  const rows = db.prepare(`SELECT setting_key, setting_value FROM settings`).all() as Array<{ setting_key: string; setting_value: string }>;
-  const defaultSettings: Record<string, string> = {
-    confidence_threshold: '0.40',
-    duplicate_cooldown_sec: '4',
-    continuous_grouping_window_sec: '12',
-    activity_window_min: '15',
-    alerts_critical_enabled: 'true',
-    alerts_high_enabled: 'true',
-    notifications_enabled: 'true',
-    chime_enabled: 'false',
-    chime_severity: 'Critical',
-    ai_service_url: 'http://127.0.0.1:5000',
-  };
-  for (const r of rows) defaultSettings[r.setting_key] = r.setting_value;
-  res.json(defaultSettings);
+app.get('/api/settings', requireAuth, (req: AuthenticatedRequest, res) => {
+  res.json(getUserSettingsMap(req.user!.id));
 });
 
-app.post('/api/settings', (req, res) => {
+app.post('/api/settings', requireAuth, (req: AuthenticatedRequest, res) => {
+  const userId = req.user!.id;
   const body = req.body || {};
   let entries: Array<{ key: string; value: unknown }> = [];
 
@@ -556,7 +793,6 @@ app.post('/api/settings', (req, res) => {
     return res.status(400).json({ error: 'No settings provided. Pass { key, value } or { settings: { ... } }' });
   }
 
-  // Validate all entries first
   const validatedEntries: Array<{ key: string; normalizedValue: string }> = [];
   for (const item of entries) {
     const result = validateSetting(item.key, item.value);
@@ -566,26 +802,15 @@ app.post('/api/settings', (req, res) => {
     validatedEntries.push({ key: item.key, normalizedValue: result.normalizedValue });
   }
 
-  // Persist all in transaction
-  const insertStmt = db.prepare(`
-    INSERT INTO settings (setting_key, setting_value)
-    VALUES (?, ?)
-    ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value
-  `);
-
   const saveAll = db.transaction((items: Array<{ key: string; normalizedValue: string }>) => {
     for (const item of items) {
-      insertStmt.run(item.key, item.normalizedValue);
+      setUserSetting(userId, item.key, item.normalizedValue);
     }
   });
 
   saveAll(validatedEntries);
 
-  // Return full refreshed settings
-  const rows = db.prepare(`SELECT setting_key, setting_value FROM settings`).all() as Array<{ setting_key: string; setting_value: string }>;
-  const allSettings: Record<string, string> = {};
-  for (const r of rows) allSettings[r.setting_key] = r.setting_value;
-
+  const allSettings = getUserSettingsMap(userId);
   const updatedMap: Record<string, string> = {};
   for (const item of validatedEntries) {
     updatedMap[item.key] = item.normalizedValue;

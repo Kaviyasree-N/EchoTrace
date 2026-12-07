@@ -1,4 +1,4 @@
-import { CONFIDENCE_THRESHOLD, SAMPLE_RATE } from '../../src/config.ts';
+import { CONFIDENCE_THRESHOLD, SAMPLE_RATE, UNKNOWN_SOUND_CLASS, getSoundCategory } from '../../src/config.ts';
 
 export interface ClassificationPrediction {
   sound_class: string;
@@ -13,7 +13,9 @@ export interface VadSummary {
 export interface ClassificationResult {
   detected: boolean;
   sound_class: string | null;
+  sound_category?: string;
   confidence: number;
+  is_uncertain?: boolean;
   duration: number;
   inference_engine: string;
   predictions: ClassificationPrediction[];
@@ -106,10 +108,13 @@ interface SessionTemporalState {
   lastSeenMs: number;
   emaScores: Record<string, number>;
   consecutive: Record<string, number>;
+  lastSelected: string | null;
 }
 
 const TEMPORAL_TTL_MS = 8000;
 const EMA_ALPHA = 0.55;
+const TEMPORAL_HYSTERESIS_BONUS = 0.04;
+const UNCERTAIN_MIN_RMS = 0.028;
 const FOOTSTEPS_CONFIRMATION_CHUNKS = 2;
 const FOOTSTEPS_HIGH_CONF_BYPASS = 0.90;
 const sessionStates = new Map<string, SessionTemporalState>();
@@ -504,7 +509,7 @@ function evaluateTemporalSmoothing(
   vad: VadFeatures,
   baseThreshold?: number,
   bypassSmoothing: boolean = false
-): { selectedClass: string | null; confidence: number; smoothed: boolean } {
+): { selectedClass: string | null; confidence: number; smoothed: boolean; heldForConfirm: boolean } {
   const now = Date.now();
   const key = (sessionId || 'default').trim() || 'default';
 
@@ -516,7 +521,7 @@ function evaluateTemporalSmoothing(
 
   let state = sessionStates.get(key);
   if (!state) {
-    state = { lastSeenMs: now, emaScores: {}, consecutive: {} };
+    state = { lastSeenMs: now, emaScores: {}, consecutive: {}, lastSelected: null };
     sessionStates.set(key, state);
   } else {
     state.lastSeenMs = now;
@@ -536,7 +541,8 @@ function evaluateTemporalSmoothing(
     if (score >= thresh) {
       state.emaScores[crit] = score;
       state.consecutive[crit] = (state.consecutive[crit] || 0) + 1;
-      return { selectedClass: crit, confidence: Math.round(score * 1000) / 1000, smoothed: false };
+      state.lastSelected = crit;
+      return { selectedClass: crit, confidence: Math.round(score * 1000) / 1000, smoothed: false, heldForConfirm: false };
     }
   }
 
@@ -573,16 +579,23 @@ function evaluateTemporalSmoothing(
     }
   }
 
+  const lastSelected = state.lastSelected;
   const candidates = Object.entries(adjusted)
     .filter(([cls, score]) => score >= getEffectiveThreshold(cls, baseThreshold))
-    .sort((a, b) => b[1] - a[1]);
+    .map(([cls, score]) => ({
+      cls,
+      score,
+      rankScore: score + (!bypassSmoothing && cls === lastSelected ? TEMPORAL_HYSTERESIS_BONUS : 0),
+    }))
+    .sort((a, b) => b.rankScore - a.rankScore);
 
   if (candidates.length === 0) {
     for (const k of Object.keys(state.consecutive)) state.consecutive[k] = 0;
-    return { selectedClass: null, confidence: 0, smoothed: !bypassSmoothing };
+    state.lastSelected = null;
+    return { selectedClass: null, confidence: 0, smoothed: !bypassSmoothing, heldForConfirm: false };
   }
 
-  const [topCls, topScore] = candidates[0];
+  const { cls: topCls, score: topScore } = candidates[0];
   for (const k of Object.keys(state.consecutive)) {
     if (k !== topCls) state.consecutive[k] = 0;
   }
@@ -593,23 +606,27 @@ function evaluateTemporalSmoothing(
     const confirmedByHighConf =
       rawFootsteps >= FOOTSTEPS_HIGH_CONF_BYPASS && !vad.isSpeechActive && vad.speechProbability < 0.35;
     if (!confirmedByChunks && !confirmedByHighConf) {
-      for (const [secCls, secScore] of candidates.slice(1)) {
+      for (const { cls: secCls, score: secScore } of candidates.slice(1)) {
         if (SPEECH_CLASSES.has(secCls) && vad.isSpeechActive) {
+          state.lastSelected = secCls;
           return {
             selectedClass: secCls,
             confidence: Math.round(secScore * 1000) / 1000,
             smoothed: true,
+            heldForConfirm: false,
           };
         }
       }
-      return { selectedClass: null, confidence: 0, smoothed: true };
+      return { selectedClass: null, confidence: 0, smoothed: true, heldForConfirm: true };
     }
   }
 
+  state.lastSelected = topCls;
   return {
     selectedClass: topCls,
     confidence: Math.round(topScore * 1000) / 1000,
     smoothed: !bypassSmoothing,
+    heldForConfirm: false,
   };
 }
 
@@ -749,10 +766,29 @@ export function classifyWaveform(
         ? 'Loud impacts'
         : 'Water tap, faucet';
     const fallbackConf = Math.round(Math.max(0.12, Math.min(0.32, vad.rms * 0.8)) * 1000) / 1000;
+    if (vad.rms >= UNCERTAIN_MIN_RMS) {
+      return {
+        detected: true,
+        sound_class: UNKNOWN_SOUND_CLASS,
+        sound_category: 'Uncertain',
+        confidence: Math.round(Math.max(0.18, Math.min(0.39, fallbackConf)) * 1000) / 1000,
+        is_uncertain: true,
+        duration,
+        inference_engine: 'acoustic_spectral_engine',
+        predictions: [{ sound_class: fallbackLabel, confidence: fallbackConf }],
+        vad: {
+          is_speech_active: vad.isSpeechActive,
+          speech_probability: vad.speechProbability,
+        },
+        smoothed: false,
+      };
+    }
     return {
       detected: false,
       sound_class: null,
+      sound_category: 'Uncertain',
       confidence: 0,
+      is_uncertain: false,
       duration,
       inference_engine: 'acoustic_spectral_engine',
       predictions: [{ sound_class: fallbackLabel, confidence: fallbackConf }],
@@ -778,10 +814,29 @@ export function classifyWaveform(
   );
 
   if (!decision.selectedClass) {
+    if (!decision.heldForConfirm && vad.rms >= UNCERTAIN_MIN_RMS) {
+      return {
+        detected: true,
+        sound_class: UNKNOWN_SOUND_CLASS,
+        sound_category: 'Uncertain',
+        confidence: Math.round(Math.max(0.18, Math.min(0.39, predictions[0].confidence * 0.45)) * 1000) / 1000,
+        is_uncertain: true,
+        duration,
+        inference_engine: 'acoustic_spectral_engine',
+        predictions,
+        vad: {
+          is_speech_active: vad.isSpeechActive,
+          speech_probability: vad.speechProbability,
+        },
+        smoothed: decision.smoothed,
+      };
+    }
     return {
       detected: false,
       sound_class: null,
+      sound_category: 'Uncertain',
       confidence: 0,
+      is_uncertain: false,
       duration,
       inference_engine: 'acoustic_spectral_engine',
       predictions,
@@ -796,7 +851,9 @@ export function classifyWaveform(
   return {
     detected: true,
     sound_class: decision.selectedClass,
+    sound_category: getSoundCategory(decision.selectedClass),
     confidence: decision.confidence,
+    is_uncertain: false,
     duration,
     inference_engine: 'acoustic_spectral_engine',
     predictions,

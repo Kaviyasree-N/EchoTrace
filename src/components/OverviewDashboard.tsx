@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useState } from 'react';
+import { getSoundCategory, UNKNOWN_SOUND_CLASS } from '../config';
 import type { Activity, AiStatus, Alert, SoundEvent, StatsData } from '../types';
 
 interface OverviewDashboardProps {
@@ -22,9 +23,10 @@ interface OverviewDashboardProps {
   onToggleSimulator: () => void;
   onTriggerSimulatedSound: (soundClass: string, confidence?: number) => void;
   onAcknowledgeAlert: (alertId: number) => void;
+  onResolveAlert: (alertId: number) => void;
   onAcknowledgeAllAlerts: () => void;
   onTestChime: () => void;
-  onNavigateTab: (tab: 'overview' | 'alerts' | 'activities' | 'history' | 'analytics') => void;
+  onNavigateTab: (tab: 'overview' | 'alerts' | 'activities' | 'upload' | 'history' | 'analytics') => void;
   formatTime: (ts: string) => string;
   formatDateTime: (ts: string) => string;
 }
@@ -167,19 +169,45 @@ export default function OverviewDashboard({
   onToggleSimulator,
   onTriggerSimulatedSound,
   onAcknowledgeAlert,
+  onResolveAlert,
   onAcknowledgeAllAlerts,
   onTestChime,
   onNavigateTab,
   formatTime,
   formatDateTime,
 }: OverviewDashboardProps) {
-  // Prioritize unacknowledged alerts first, keeping dashboard scannable
-  const displayedAlerts = [...alerts]
-    .sort((a, b) => a.acknowledged - b.acknowledged)
+  const [alertSeverityFilter, setAlertSeverityFilter] = useState<'All' | 'Critical' | 'High' | 'Medium'>('All');
+
+  const filteredAlerts = alerts.filter((a) =>
+    alertSeverityFilter === 'All' ? true : a.severity === alertSeverityFilter
+  );
+
+  // Prioritize unresolved & unacknowledged alerts first, keeping dashboard scannable
+  const displayedAlerts = [...filteredAlerts]
+    .sort((a, b) => (a.resolved ?? 0) - (b.resolved ?? 0) || a.acknowledged - b.acknowledged)
     .slice(0, 5);
 
   const displayedEvents = recentEvents.slice(0, 6);
   const displayedActivities = activities.slice(0, 4);
+  const latestEvent = recentEvents[0] || null;
+  const latestCategory = latestEvent
+    ? latestEvent.sound_category || getSoundCategory(latestEvent.sound_class)
+    : null;
+
+  const categoryColor = (cat: string) => {
+    switch (cat) {
+      case 'Safety':
+        return { color: '#f85149', bg: 'rgba(248, 81, 73, 0.14)', border: 'rgba(248, 81, 73, 0.45)' };
+      case 'Speech':
+        return { color: '#3fb950', bg: 'rgba(63, 185, 80, 0.14)', border: 'rgba(63, 185, 80, 0.4)' };
+      case 'Movement':
+        return { color: '#58a6ff', bg: 'rgba(88, 166, 255, 0.14)', border: 'rgba(88, 166, 255, 0.35)' };
+      case 'Uncertain':
+        return { color: '#e3b341', bg: 'rgba(227, 179, 65, 0.12)', border: 'rgba(227, 179, 65, 0.4)' };
+      default:
+        return { color: '#c9d1d9', bg: '#21262d', border: '#30363d' };
+    }
+  };
 
   const severityStyle = (severity: Alert['severity']) => {
     switch (severity) {
@@ -626,6 +654,129 @@ export default function OverviewDashboard({
         </div>
       </section>
 
+      {/* ── LATEST DETECTED SOUND & DAILY SUMMARY STRIP ──────────────────────── */}
+      <section
+        aria-label="Latest Detected Sound and Daily Summary"
+        style={{
+          backgroundColor: '#161b22',
+          border: '1px solid #30363d',
+          borderRadius: '10px',
+          padding: '16px 20px',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '16px',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flex: '1 1 300px' }}>
+          <div
+            style={{
+              width: '38px',
+              height: '38px',
+              borderRadius: '8px',
+              backgroundColor: 'rgba(88, 166, 255, 0.12)',
+              border: '1px solid rgba(88, 166, 255, 0.35)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              color: '#58a6ff',
+              flexShrink: 0,
+            }}
+          >
+            <WaveIcon size={18} />
+          </div>
+          {latestEvent ? (
+            <div>
+              <div style={{ fontSize: '0.74rem', color: '#8b949e', fontWeight: 500 }}>
+                Latest Detected Sound
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginTop: '2px' }}>
+                <span style={{ fontSize: '1.02rem', fontWeight: 700, color: '#ffffff' }}>
+                  {latestEvent.sound_class}
+                </span>
+                {latestCategory && (
+                  <span
+                    style={{
+                      fontSize: '0.7rem',
+                      fontWeight: 600,
+                      color: categoryColor(latestCategory).color,
+                      backgroundColor: categoryColor(latestCategory).bg,
+                      border: `1px solid ${categoryColor(latestCategory).border}`,
+                      borderRadius: '4px',
+                      padding: '1px 6px',
+                    }}
+                  >
+                    {latestCategory}
+                  </span>
+                )}
+                <span style={{ fontSize: '0.84rem', fontWeight: 700, color: '#58a6ff', fontVariantNumeric: 'tabular-nums' }}>
+                  {Math.round(latestEvent.confidence * 100)}%
+                </span>
+              </div>
+              <div style={{ fontSize: '0.78rem', color: '#8b949e', marginTop: '2px' }}>
+                {latestEvent.room} · {formatDateTime(latestEvent.timestamp)} ·{' '}
+                {latestEvent.source === 'microphone'
+                  ? 'Microphone'
+                  : latestEvent.source === 'upload'
+                  ? 'Uploaded Audio'
+                  : 'Simulator'}
+                {latestEvent.sound_class === UNKNOWN_SOUND_CLASS && ' · Low-confidence ambient noise'}
+              </div>
+            </div>
+          ) : (
+            <div>
+              <div style={{ fontSize: '0.74rem', color: '#8b949e' }}>Latest Detected Sound</div>
+              <div style={{ fontSize: '0.9rem', fontWeight: 600, color: '#c9d1d9', marginTop: '2px' }}>
+                Waiting for first ambient detection…
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Daily Sound Summary Metrics */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '18px', flexWrap: 'wrap' }}>
+          <div>
+            <div style={{ fontSize: '0.7rem', color: '#8b949e' }}>Daily Summary</div>
+            <div style={{ fontSize: '0.86rem', fontWeight: 600, color: '#e6edf3', marginTop: '2px' }}>
+              {stats.today} events today
+            </div>
+          </div>
+          <div style={{ width: '1px', height: '28px', backgroundColor: '#30363d' }} />
+          <div>
+            <div style={{ fontSize: '0.7rem', color: '#8b949e' }}>This Week</div>
+            <div style={{ fontSize: '0.86rem', fontWeight: 600, color: '#e6edf3', marginTop: '2px' }}>
+              {stats.thisWeek} events
+            </div>
+          </div>
+          <div style={{ width: '1px', height: '28px', backgroundColor: '#30363d' }} />
+          <div>
+            <div style={{ fontSize: '0.7rem', color: '#8b949e' }}>Alerts Resolved</div>
+            <div style={{ fontSize: '0.86rem', fontWeight: 600, color: '#3fb950', marginTop: '2px' }}>
+              {stats.alertsSummary?.resolved ?? 0} / {stats.alertsSummary?.total ?? 0}
+            </div>
+          </div>
+          <button
+            type="button"
+            className="et-btn"
+            onClick={() => onNavigateTab('upload')}
+            style={{
+              backgroundColor: '#21262d',
+              color: '#58a6ff',
+              border: '1px solid #30363d',
+              borderRadius: '6px',
+              padding: '7px 12px',
+              fontSize: '0.78rem',
+              fontWeight: 600,
+              cursor: 'pointer',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            Analyze Audio File →
+          </button>
+        </div>
+      </section>
+
       {/* ── 4 & 5. CAREGIVER ALERTS & RECENT SOUND EVENTS ───────────────────── */}
       <div className="et-two-col">
         {/* 4. Caregiver Alerts */}
@@ -656,6 +807,26 @@ export default function OverviewDashboard({
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <select
+                aria-label="Filter alerts by severity"
+                value={alertSeverityFilter}
+                onChange={(e) => setAlertSeverityFilter(e.target.value as any)}
+                style={{
+                  backgroundColor: '#21262d',
+                  color: '#c9d1d9',
+                  border: '1px solid #30363d',
+                  borderRadius: '6px',
+                  padding: '5px 8px',
+                  fontSize: '0.75rem',
+                  fontWeight: 500,
+                  cursor: 'pointer',
+                }}
+              >
+                <option value="All">All Severities</option>
+                <option value="Critical">Critical</option>
+                <option value="High">High</option>
+                <option value="Medium">Medium</option>
+              </select>
               <button
                 type="button"
                 className="et-btn"
@@ -718,7 +889,8 @@ export default function OverviewDashboard({
             <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
               {displayedAlerts.map((al) => {
                 const sev = severityStyle(al.severity);
-                const isPending = al.acknowledged === 0;
+                const isResolved = al.resolved === 1;
+                const isPending = al.acknowledged === 0 && !isResolved;
                 return (
                   <div
                     key={al.id}
@@ -760,49 +932,77 @@ export default function OverviewDashboard({
                         <span aria-hidden="true"> · </span>
                         <span>{formatDateTime(al.timestamp)}</span>
                         <span aria-hidden="true"> · </span>
-                        <span>{al.source === 'microphone' ? 'Microphone' : 'Simulated'}</span>
+                        <span>
+                          {al.source === 'microphone'
+                            ? 'Microphone'
+                            : al.source === 'upload'
+                            ? 'Uploaded Audio'
+                            : 'Simulated'}
+                        </span>
                       </div>
                     </div>
 
-                    {isPending ? (
-                      <button
-                        type="button"
-                        className="et-btn"
-                        onClick={() => onAcknowledgeAlert(al.id)}
-                        style={{
-                          backgroundColor: '#21262d',
-                          color: '#e6edf3',
-                          border: '1px solid #30363d',
-                          borderRadius: '6px',
-                          padding: '7px 12px',
-                          fontSize: '0.78rem',
-                          fontWeight: 600,
-                          cursor: 'pointer',
-                          whiteSpace: 'nowrap',
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '5px',
-                        }}
-                      >
-                        <CheckIcon size={13} color="#3fb950" />
-                        Acknowledge
-                      </button>
-                    ) : (
-                      <span
-                        style={{
-                          fontSize: '0.76rem',
-                          color: '#3fb950',
-                          fontWeight: 500,
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '4px',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        <CheckIcon size={13} color="#3fb950" />
-                        Acknowledged
-                      </span>
-                    )}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                      {isPending && (
+                        <button
+                          type="button"
+                          className="et-btn"
+                          onClick={() => onAcknowledgeAlert(al.id)}
+                          style={{
+                            backgroundColor: '#21262d',
+                            color: '#e6edf3',
+                            border: '1px solid #30363d',
+                            borderRadius: '6px',
+                            padding: '6px 10px',
+                            fontSize: '0.75rem',
+                            fontWeight: 600,
+                            cursor: 'pointer',
+                            whiteSpace: 'nowrap',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '4px',
+                          }}
+                        >
+                          <CheckIcon size={12} color="#58a6ff" />
+                          Acknowledge
+                        </button>
+                      )}
+                      {!isResolved ? (
+                        <button
+                          type="button"
+                          className="et-btn"
+                          onClick={() => onResolveAlert(al.id)}
+                          style={{
+                            backgroundColor: 'rgba(63, 185, 80, 0.14)',
+                            color: '#3fb950',
+                            border: '1px solid rgba(63, 185, 80, 0.4)',
+                            borderRadius: '6px',
+                            padding: '6px 10px',
+                            fontSize: '0.75rem',
+                            fontWeight: 600,
+                            cursor: 'pointer',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          Resolve
+                        </button>
+                      ) : (
+                        <span
+                          style={{
+                            fontSize: '0.75rem',
+                            color: '#3fb950',
+                            fontWeight: 600,
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '4px',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          <CheckIcon size={13} color="#3fb950" />
+                          Resolved
+                        </span>
+                      )}
+                    </div>
                   </div>
                 );
               })}
@@ -869,53 +1069,70 @@ export default function OverviewDashboard({
 
           {displayedEvents.length > 0 ? (
             <div style={{ display: 'flex', flexDirection: 'column' }}>
-              {displayedEvents.map((ev, index) => (
-                <div
-                  key={ev.id}
-                  style={{
-                    padding: '11px 4px',
-                    borderBottom: index === displayedEvents.length - 1 ? 'none' : '1px solid #21262d',
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    gap: '12px',
-                  }}
-                >
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                      <span style={{ fontSize: '0.9rem', fontWeight: 600, color: '#ffffff' }}>
-                        {ev.sound_class}
-                      </span>
-                      {ev.duration > 1 && (
-                        <span style={{ fontSize: '0.74rem', color: '#8b949e', fontVariantNumeric: 'tabular-nums' }}>
-                          {ev.duration}s
-                        </span>
-                      )}
-                    </div>
-                    <div style={{ fontSize: '0.78rem', color: '#8b949e', marginTop: '3px', fontVariantNumeric: 'tabular-nums' }}>
-                      <span>{ev.room}</span>
-                      <span aria-hidden="true"> · </span>
-                      <span>{formatTime(ev.timestamp)}</span>
-                      <span aria-hidden="true"> · </span>
-                      <span style={{ color: ev.source === 'microphone' ? '#3fb950' : '#8b949e' }}>
-                        {ev.source === 'microphone' ? 'Microphone' : 'Simulator'}
-                      </span>
-                    </div>
-                  </div>
-
+              {displayedEvents.map((ev, index) => {
+                const evCat = ev.sound_category || getSoundCategory(ev.sound_class);
+                const evCatStyle = categoryColor(evCat);
+                return (
                   <div
+                    key={ev.id}
                     style={{
-                      fontSize: '0.86rem',
-                      fontWeight: 600,
-                      color: '#58a6ff',
-                      fontVariantNumeric: 'tabular-nums',
-                      whiteSpace: 'nowrap',
+                      padding: '11px 4px',
+                      borderBottom: index === displayedEvents.length - 1 ? 'none' : '1px solid #21262d',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: '12px',
                     }}
                   >
-                    {Math.round(ev.confidence * 100)}%
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: '0.9rem', fontWeight: 600, color: '#ffffff' }}>
+                          {ev.sound_class}
+                        </span>
+                        <span
+                          style={{
+                            fontSize: '0.68rem',
+                            fontWeight: 600,
+                            color: evCatStyle.color,
+                            backgroundColor: evCatStyle.bg,
+                            border: `1px solid ${evCatStyle.border}`,
+                            borderRadius: '4px',
+                            padding: '1px 5px',
+                          }}
+                        >
+                          {evCat}
+                        </span>
+                        {ev.duration > 1 && (
+                          <span style={{ fontSize: '0.74rem', color: '#8b949e', fontVariantNumeric: 'tabular-nums' }}>
+                            {ev.duration}s
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ fontSize: '0.78rem', color: '#8b949e', marginTop: '3px', fontVariantNumeric: 'tabular-nums' }}>
+                        <span>{ev.room}</span>
+                        <span aria-hidden="true"> · </span>
+                        <span>{formatTime(ev.timestamp)}</span>
+                        <span aria-hidden="true"> · </span>
+                        <span style={{ color: ev.source === 'microphone' ? '#3fb950' : ev.source === 'upload' ? '#58a6ff' : '#8b949e' }}>
+                          {ev.source === 'microphone' ? 'Microphone' : ev.source === 'upload' ? 'Uploaded' : 'Simulator'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div
+                      style={{
+                        fontSize: '0.86rem',
+                        fontWeight: 600,
+                        color: evCat === 'Uncertain' ? '#e3b341' : '#58a6ff',
+                        fontVariantNumeric: 'tabular-nums',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {Math.round(ev.confidence * 100)}%
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           ) : (
             <div

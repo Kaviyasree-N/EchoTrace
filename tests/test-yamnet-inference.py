@@ -303,7 +303,7 @@ class TestYAMNetInference(unittest.TestCase):
             "low_band_ratio": 0.15,
             "speech_band_ratio": 0.75,
         }
-        chosen, conf, _ema, _sm = smoother.evaluate(
+        chosen, conf, _ema, _sm, _held = smoother.evaluate(
             session_id="vad-override",
             raw_target_scores={"Footsteps": 0.62, "Speech": 0.55},
             vad_info=vad_speech,
@@ -340,6 +340,87 @@ class TestYAMNetInference(unittest.TestCase):
                 self.assertEqual(data.get("sound_class"), "Speech")
                 self.assertEqual(data.get("client_session_id"), "http-test-session")
             print("  ✓ test_13_http_json_samples_endpoint passed")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_14_unknown_uncertain_sound_for_ambiguous_audio(self):
+        """Verify audible ambiguous/low-confidence audio classifies as Unknown/Uncertain Sound."""
+        sr = 16000
+        # Audible but ambiguous tone/noise mixture (420 Hz + low-level broadband, RMS >= 0.028)
+        rng = random.Random(1234)
+        ambiguous = [
+            0.09 * math.sin(2 * math.pi * 420.0 * (i / sr)) + 0.03 * (rng.random() * 2 - 1)
+            for i in range(sr)
+        ]
+        res = detector.classify_waveform(ambiguous, client_session_id="test-uncertain-session")
+        self.assertIsNotNone(res)
+        self.assertEqual(res.get("sound_class"), config.UNKNOWN_SOUND_CLASS)
+        self.assertEqual(res.get("sound_category"), "Uncertain")
+        self.assertTrue(res.get("is_uncertain"))
+        self.assertLess(res.get("confidence", 1.0), 0.40)
+        print(f"  ✓ test_14_unknown_uncertain_sound_for_ambiguous_audio passed (conf={res.get('confidence')})")
+
+    def test_15_temporal_hysteresis_stability(self):
+        """Verify temporal hysteresis keeps prior selected class steady across close score ties."""
+        smoother = detector.TemporalPredictionSmoother(alpha=1.0)
+        vad_quiet = {
+            "is_speech_active": False,
+            "speech_probability": 0.05,
+            "voiced_frame_ratio": 0.02,
+            "low_band_ratio": 0.25,
+            "speech_band_ratio": 0.25,
+        }
+        cls1, _, _, _, _ = smoother.evaluate(
+            session_id="hyst-test",
+            raw_target_scores={"Door": 0.65, "Knock": 0.45},
+            vad_info=vad_quiet,
+        )
+        self.assertEqual(cls1, "Door")
+
+        # Next chunk: Knock slightly edges Door by 0.02, within hysteresis bonus (0.04) -> stays Door
+        cls2, _, _, _, _ = smoother.evaluate(
+            session_id="hyst-test",
+            raw_target_scores={"Door": 0.56, "Knock": 0.58},
+            vad_info=vad_quiet,
+        )
+        self.assertEqual(cls2, "Door", f"Expected hysteresis to hold 'Door', got {cls2}")
+        print("  ✓ test_15_temporal_hysteresis_stability passed")
+
+    def test_16_http_analyze_chunks_endpoint(self):
+        """Verify ai-service HTTP /analyze-chunks processes multi-chunk audio sequentially."""
+        server = HTTPServer(("127.0.0.1", 0), ai_main.AIServiceHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            speech_chunk = make_speech_like_waveform(1.0, 16000)
+            smoke_chunk = make_smoke_alarm_waveform(1.0, 16000)
+            payload = json.dumps({
+                "chunks": [speech_chunk, smoke_chunk],
+                "sample_rate": 16000,
+                "clientSessionId": "http-chunks-test",
+                "confidence_threshold": 0.40,
+            }).encode("utf-8")
+
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/analyze-chunks",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                self.assertEqual(resp.status, 200)
+                data = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(data.get("success"))
+                chunks = data.get("chunks", [])
+                self.assertEqual(len(chunks), 2)
+                self.assertEqual(chunks[0]["sound_class"], "Speech")
+                self.assertEqual(chunks[0]["sound_category"], "Speech & Voice")
+                self.assertEqual(chunks[1]["sound_class"], "Smoke detector, smoke alarm")
+                self.assertEqual(chunks[1]["sound_category"], "Safety & Emergency")
+            print("  ✓ test_16_http_analyze_chunks_endpoint passed")
         finally:
             server.shutdown()
             server.server_close()

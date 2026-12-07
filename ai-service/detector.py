@@ -31,10 +31,14 @@ from config import (
     SPEECH_CLASSES,
     TARGET_CLASSES,
     TEMPORAL_EMA_ALPHA,
+    TEMPORAL_HYSTERESIS_BONUS,
     TEMPORAL_SESSION_TTL_SEC,
     TEMPORAL_SMOOTHING_WINDOW,
+    UNCERTAIN_MIN_RMS,
+    UNKNOWN_SOUND_CLASS,
     YAMNET_CLASS_MAP_URL,
     YAMNET_MODEL_URL,
+    get_sound_category,
 )
 
 logger = logging.getLogger("EchoTrace-Detector")
@@ -121,6 +125,7 @@ class TemporalPredictionSmoother:
                 "ema_scores": {},
                 "history": deque(maxlen=self._window_size),
                 "consecutive": {},
+                "last_selected": None,
             }
             self._sessions[session_key] = state
         else:
@@ -134,10 +139,10 @@ class TemporalPredictionSmoother:
         vad_info: Dict[str, Any],
         base_threshold: Optional[float] = None,
         bypass_smoothing: bool = False,
-    ) -> Tuple[Optional[str], float, Dict[str, float], bool]:
+    ) -> Tuple[Optional[str], float, Dict[str, float], bool, bool]:
         """
         Update temporal state and return:
-        (selected_class, selected_confidence, smoothed_scores, was_smoothed)
+        (selected_class, selected_confidence, smoothed_scores, was_smoothed, held_for_confirmation)
         """
         now = time.monotonic()
         session_key = (session_id or "default").strip() or "default"
@@ -174,7 +179,8 @@ class TemporalPredictionSmoother:
                     ema_scores[crit_cls] = round(crit_score, 4)
                     history.append(crit_cls)
                     consecutive[crit_cls] = consecutive.get(crit_cls, 0) + 1
-                    return crit_cls, round(crit_score, 3), dict(ema_scores), False
+                    state["last_selected"] = crit_cls
+                    return crit_cls, round(crit_score, 3), dict(ema_scores), False, False
 
             # 2. Update EMA scores for all classes
             all_keys = set(ema_scores.keys()) | set(raw_target_scores.keys())
@@ -227,23 +233,26 @@ class TemporalPredictionSmoother:
                     ):
                         adjusted_scores["Footsteps"] = round(adjusted_scores["Speech"] * 0.70, 4)
 
-            # 4. Select best candidate above its category-specific threshold
-            candidates: List[Tuple[str, float]] = []
+            # 4. Select best candidate above its category-specific threshold with temporal hysteresis
+            last_selected = state.get("last_selected")
+            candidates: List[Tuple[str, float, float]] = []
             for cls, score in adjusted_scores.items():
                 thresh = get_effective_threshold(cls, base_threshold)
                 if score >= thresh:
-                    candidates.append((cls, score))
+                    rank_score = score + (TEMPORAL_HYSTERESIS_BONUS if (not bypass_smoothing and cls == last_selected) else 0.0)
+                    candidates.append((cls, score, rank_score))
 
-            candidates.sort(key=lambda item: item[1], reverse=True)
+            candidates.sort(key=lambda item: item[2], reverse=True)
 
             if not candidates:
                 history.append(None)
+                state["last_selected"] = None
                 # Decay consecutive counters when silence/non-target returns
                 for k in list(consecutive.keys()):
                     consecutive[k] = 0
-                return None, 0.0, new_ema, not bypass_smoothing
+                return None, 0.0, new_ema, not bypass_smoothing, False
 
-            top_cls, top_score = candidates[0]
+            top_cls, top_score, _ = candidates[0]
 
             # Update consecutive counts
             for k in list(consecutive.keys()):
@@ -262,12 +271,14 @@ class TemporalPredictionSmoother:
                 )
                 if not (confirmed_by_chunks or confirmed_by_high_conf):
                     # Check if Speech is a valid secondary candidate while Footsteps is held for confirmation
-                    for sec_cls, sec_score in candidates[1:]:
+                    for sec_cls, sec_score, _ in candidates[1:]:
                         if sec_cls in SPEECH_CLASSES and speech_active:
-                            return sec_cls, round(sec_score, 3), new_ema, True
-                    return None, 0.0, new_ema, True
+                            state["last_selected"] = sec_cls
+                            return sec_cls, round(sec_score, 3), new_ema, True, False
+                    return None, 0.0, new_ema, True, True
 
-            return top_cls, round(top_score, 3), new_ema, not bypass_smoothing
+            state["last_selected"] = top_cls
+            return top_cls, round(top_score, 3), new_ema, not bypass_smoothing, False
 
 
 _temporal_smoother = TemporalPredictionSmoother()
@@ -480,7 +491,7 @@ def classify_waveform(
                 if "Speech" in target_raw_scores and target_raw_scores["Speech"] >= 0.22:
                     target_raw_scores["Speech"] = min(1.0, target_raw_scores["Speech"] * 1.12)
 
-            matched_sound, matched_conf, _smoothed_map, was_smoothed = _temporal_smoother.evaluate(
+            matched_sound, matched_conf, _smoothed_map, was_smoothed, held_for_confirm = _temporal_smoother.evaluate(
                 session_id=client_session_id,
                 raw_target_scores=target_raw_scores,
                 vad_info=vad_info,
@@ -491,7 +502,30 @@ def classify_waveform(
             if matched_sound:
                 return {
                     "sound_class": matched_sound,
+                    "sound_category": get_sound_category(matched_sound),
                     "confidence": matched_conf,
+                    "is_uncertain": False,
+                    "duration": duration,
+                    "inference_engine": "yamnet_neural_network",
+                    "predictions": all_predictions,
+                    "vad": {
+                        "is_speech_active": vad_info["is_speech_active"],
+                        "speech_probability": vad_info["speech_probability"],
+                    },
+                    "smoothed": was_smoothed,
+                }
+
+            # Emit Unknown/Uncertain Sound when audible sound fails all known thresholds (and isn't held for Footsteps)
+            if not held_for_confirm and float(vad_info.get("rms", 0.0)) >= UNCERTAIN_MIN_RMS:
+                best_raw = max(target_raw_scores.values()) if target_raw_scores else (
+                    all_predictions[0]["confidence"] if all_predictions else 0.22
+                )
+                uncertain_conf = round(max(0.18, min(0.39, float(best_raw))), 3)
+                return {
+                    "sound_class": UNKNOWN_SOUND_CLASS,
+                    "sound_category": "Uncertain",
+                    "confidence": uncertain_conf,
+                    "is_uncertain": True,
                     "duration": duration,
                     "inference_engine": "yamnet_neural_network",
                     "predictions": all_predictions,
@@ -504,7 +538,9 @@ def classify_waveform(
 
             return {
                 "sound_class": None,
+                "sound_category": "Uncertain",
                 "confidence": 0.0,
+                "is_uncertain": False,
                 "duration": duration,
                 "inference_engine": "yamnet_neural_network",
                 "predictions": all_predictions,
@@ -642,13 +678,30 @@ def acoustic_spectral_classify(
 
     # Ranked prediction list (provide top non-zero spectral candidates for transparency)
     if not candidate_scores:
-        # Provide diagnostic top prediction below threshold without triggering false Drawer event
+        # Provide diagnostic top prediction below threshold
         fallback_label = "Speech" if speech_prob >= 0.30 else "Loud impacts" if is_impulsive else "Water tap, faucet"
         fallback_conf = round(max(0.12, min(0.32, rms * 0.8)), 3)
         predictions = [{"sound_class": fallback_label, "confidence": fallback_conf}]
+        if float(rms) >= UNCERTAIN_MIN_RMS:
+            return {
+                "sound_class": UNKNOWN_SOUND_CLASS,
+                "sound_category": "Uncertain",
+                "confidence": round(max(0.18, min(0.39, fallback_conf)), 3),
+                "is_uncertain": True,
+                "duration": duration,
+                "inference_engine": "acoustic_spectral_fallback",
+                "predictions": predictions,
+                "vad": {
+                    "is_speech_active": is_speech_active,
+                    "speech_probability": speech_prob,
+                },
+                "smoothed": False,
+            }
         return {
             "sound_class": None,
+            "sound_category": "Uncertain",
             "confidence": 0.0,
+            "is_uncertain": False,
             "duration": duration,
             "inference_engine": "acoustic_spectral_fallback",
             "predictions": predictions,
@@ -662,7 +715,7 @@ def acoustic_spectral_classify(
     sorted_preds = sorted(candidate_scores.items(), key=lambda item: item[1], reverse=True)
     predictions = [{"sound_class": cls, "confidence": conf} for cls, conf in sorted_preds[:5]]
 
-    matched_sound, matched_conf, _smoothed_map, was_smoothed = _temporal_smoother.evaluate(
+    matched_sound, matched_conf, _smoothed_map, was_smoothed, held_for_confirm = _temporal_smoother.evaluate(
         session_id=client_session_id,
         raw_target_scores=candidate_scores,
         vad_info=vad_info,
@@ -670,9 +723,44 @@ def acoustic_spectral_classify(
         bypass_smoothing=bypass_smoothing,
     )
 
+    if matched_sound:
+        return {
+            "sound_class": matched_sound,
+            "sound_category": get_sound_category(matched_sound),
+            "confidence": matched_conf,
+            "is_uncertain": False,
+            "duration": duration,
+            "inference_engine": "acoustic_spectral_fallback",
+            "predictions": predictions,
+            "vad": {
+                "is_speech_active": is_speech_active,
+                "speech_probability": speech_prob,
+            },
+            "smoothed": was_smoothed,
+        }
+
+    if not held_for_confirm and float(rms) >= UNCERTAIN_MIN_RMS:
+        uncertain_conf = round(max(0.18, min(0.39, float(sorted_preds[0][1]) * 0.45)), 3)
+        return {
+            "sound_class": UNKNOWN_SOUND_CLASS,
+            "sound_category": "Uncertain",
+            "confidence": uncertain_conf,
+            "is_uncertain": True,
+            "duration": duration,
+            "inference_engine": "acoustic_spectral_fallback",
+            "predictions": predictions,
+            "vad": {
+                "is_speech_active": is_speech_active,
+                "speech_probability": speech_prob,
+            },
+            "smoothed": was_smoothed,
+        }
+
     return {
-        "sound_class": matched_sound,
-        "confidence": matched_conf if matched_sound else 0.0,
+        "sound_class": None,
+        "sound_category": "Uncertain",
+        "confidence": 0.0,
+        "is_uncertain": False,
         "duration": duration,
         "inference_engine": "acoustic_spectral_fallback",
         "predictions": predictions,

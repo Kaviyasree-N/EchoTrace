@@ -7,15 +7,21 @@
     "dev": "tsx server.ts",
     "build": "vite build",
     "lint": "tsc --noEmit",
-    "test": "tsx tests/test-backend.ts && tsx tests/test-notifications.ts && tsx tests/test-settings.ts && tsx tests/test-sessions.ts && python3 tests/test-yamnet-inference.py",
+    "test": "tsx tests/test-backend.ts && tsx tests/test-notifications.ts && tsx tests/test-settings.ts && tsx tests/test-sessions.ts && tsx tests/test-auth-and-upload.ts && python3 tests/test-yamnet-inference.py",
     "start": "node server.ts"
   },
   "dependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/bcryptjs": "^2.4.6",
+    "@types/jsonwebtoken": "^9.0.10",
+    "bcryptjs": "^3.0.3",
     "better-sqlite3": "^13.0.3",
     "cors": "^2.8.5",
     "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.3",
     "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "react-dom": "^18.3.1",
+    "tailwindcss": "^4.3.5"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^9.6.0",

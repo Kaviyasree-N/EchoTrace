@@ -119,7 +119,9 @@ class AIServiceHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {
                     "detected": False,
                     "sound_class": None,
+                    "sound_category": "Uncertain",
                     "confidence": 0.0,
+                    "is_uncertain": False,
                     "client_session_id": client_session_id,
                     "message": "No target sound detected above threshold",
                     "predictions": result.get("predictions", []) if result else [],
@@ -127,6 +129,109 @@ class AIServiceHandler(BaseHTTPRequestHandler):
                     "smoothed": result.get("smoothed", False) if result else False,
                     "inference_engine": result.get("inference_engine", status_engine) if result else status_engine,
                 })
+        elif self.path == "/analyze-chunks":
+            content_length = int(self.headers.get("Content-Length", 0))
+            if content_length == 0:
+                self._send_json(400, {"error": "Empty audio analysis payload"})
+                return
+
+            body = self.rfile.read(content_length)
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except Exception as exc:
+                self._send_json(400, {"error": f"Invalid JSON payload: {exc}"})
+                return
+
+            session_id = (
+                payload.get("clientSessionId")
+                or payload.get("client_session_id")
+                or f"upload-analysis-{threading.get_ident()}"
+            )
+            confidence_threshold = None
+            if payload.get("confidence_threshold") is not None:
+                try:
+                    confidence_threshold = float(payload["confidence_threshold"])
+                except (TypeError, ValueError):
+                    confidence_threshold = None
+
+            chunks_input = payload.get("chunks")
+            raw_audio_b64 = payload.get("audio_base64")
+            sample_rate = int(payload.get("sample_rate", SAMPLE_RATE))
+
+            waveform_chunks = []
+            if isinstance(chunks_input, list) and len(chunks_input) > 0:
+                for ch in chunks_input:
+                    if isinstance(ch, list) and len(ch) > 0:
+                        arr = [float(x) for x in ch]
+                        if sample_rate != SAMPLE_RATE and sample_rate > 0:
+                            arr = audio_processor.resample_linear(arr, sample_rate, SAMPLE_RATE)
+                        waveform_chunks.append(audio_processor.normalize_waveform(arr))
+            elif isinstance(raw_audio_b64, str) and len(raw_audio_b64) > 0:
+                try:
+                    raw_bytes = base64.b64decode(raw_audio_b64)
+                    full_wave = audio_processor.decode_audio_payload(raw_bytes, payload.get("format", ""))
+                    chunk_len = SAMPLE_RATE
+                    for start in range(0, len(full_wave), chunk_len):
+                        segment = full_wave[start:start + chunk_len]
+                        if len(segment) >= int(SAMPLE_RATE * 0.15):
+                            waveform_chunks.append(segment)
+                except Exception as exc:
+                    self._send_json(400, {"error": f"Failed to decode uploaded audio: {exc}"})
+                    return
+
+            if not waveform_chunks:
+                self._send_json(400, {"error": "No valid audio chunks provided for analysis"})
+                return
+
+            detector.reset_temporal_state(session_id)
+            results = []
+            offset_sec = 0.0
+            try:
+                for idx, chunk_samples in enumerate(waveform_chunks):
+                    dur = round(len(chunk_samples) / SAMPLE_RATE, 2)
+                    res = detector.classify_waveform(
+                        chunk_samples,
+                        client_session_id=session_id,
+                        confidence_threshold=confidence_threshold,
+                    )
+                    if res and res.get("sound_class"):
+                        results.append({
+                            "chunkIndex": idx,
+                            "startSec": round(offset_sec, 2),
+                            "endSec": round(offset_sec + dur, 2),
+                            "detected": True,
+                            "sound_class": res["sound_class"],
+                            "sound_category": res.get("sound_category", "Movement & Access"),
+                            "confidence": res["confidence"],
+                            "is_uncertain": bool(res.get("is_uncertain", False)),
+                            "vad": res.get("vad"),
+                            "predictions": res.get("predictions", []),
+                            "inference_engine": res.get("inference_engine"),
+                        })
+                    else:
+                        results.append({
+                            "chunkIndex": idx,
+                            "startSec": round(offset_sec, 2),
+                            "endSec": round(offset_sec + dur, 2),
+                            "detected": False,
+                            "sound_class": None,
+                            "sound_category": "Uncertain",
+                            "confidence": 0.0,
+                            "is_uncertain": False,
+                            "vad": res.get("vad") if res else {"is_speech_active": False, "speech_probability": 0.0},
+                            "predictions": res.get("predictions", []) if res else [],
+                            "inference_engine": res.get("inference_engine") if res else detector.get_status()["inference_engine"],
+                        })
+                    offset_sec += dur
+            finally:
+                detector.reset_temporal_state(session_id)
+
+            self._send_json(200, {
+                "success": True,
+                "duration_sec": round(offset_sec, 2),
+                "inference_engine": detector.get_status()["inference_engine"],
+                "chunks": results,
+            })
         else:
             self._send_json(404, {"error": "Endpoint not found"})
 

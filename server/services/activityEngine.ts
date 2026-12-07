@@ -1,20 +1,29 @@
-import { getDb, type DbActivity, type DbEvent } from '../database/db.ts';
+import { getDb, getEffectiveSetting, type DbActivity, type DbEvent } from '../database/db.ts';
 
-export function evaluateRecentActivities(targetRoom: string): DbActivity | null {
+export function evaluateRecentActivities(targetRoom: string, userId?: number | null): DbActivity | null {
   const db = getDb();
+  const scopedUserId = userId ?? null;
 
-  // Read configurable window
-  const windowRow = db.prepare(`SELECT setting_value FROM settings WHERE setting_key = 'activity_window_min'`).get() as { setting_value: string } | undefined;
-  const windowMin = windowRow ? parseInt(windowRow.setting_value, 10) : 15;
-
+  const windowMin = parseInt(getEffectiveSetting('activity_window_min', scopedUserId) || '15', 10);
   const cutoff = new Date(Date.now() - windowMin * 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
 
-  // Fetch recent events in this room
-  const recentEvents = db.prepare(`
-    SELECT * FROM events
-    WHERE room = ? AND timestamp >= ?
-    ORDER BY timestamp ASC
-  `).all(targetRoom, cutoff) as DbEvent[];
+  const recentEvents = (
+    scopedUserId != null
+      ? db
+          .prepare(
+            `SELECT * FROM events
+             WHERE user_id = ? AND room = ? AND timestamp >= ?
+             ORDER BY timestamp ASC`
+          )
+          .all(scopedUserId, targetRoom, cutoff)
+      : db
+          .prepare(
+            `SELECT * FROM events
+             WHERE user_id IS NULL AND room = ? AND timestamp >= ?
+             ORDER BY timestamp ASC`
+          )
+          .all(targetRoom, cutoff)
+  ) as DbEvent[];
 
   if (recentEvents.length < 2) return null;
 
@@ -23,17 +32,23 @@ export function evaluateRecentActivities(targetRoom: string): DbActivity | null 
   const startTime = recentEvents[0].timestamp;
   const endTime = recentEvents[recentEvents.length - 1].timestamp;
 
-  // Average confidence
-  const avgConfidence = Math.round(
-    (recentEvents.reduce((acc, curr) => acc + curr.confidence, 0) / recentEvents.length) * 100
-  ) / 100;
+  const avgConfidence =
+    Math.round((recentEvents.reduce((acc, curr) => acc + curr.confidence, 0) / recentEvents.length) * 100) /
+    100;
 
   let activityType: string | null = null;
   let description: string | null = null;
 
-  // Rule 1: Kitchen Preparation / Mealtime
   if (targetRoom === 'Kitchen') {
-    const kitchenSounds = ['Water tap, faucet', 'Dishes, pots, and pans', 'Coffee maker', 'Microwave oven', 'Cupboard', 'Stove', 'Frying (food)'];
+    const kitchenSounds = [
+      'Water tap, faucet',
+      'Dishes, pots, and pans',
+      'Coffee maker',
+      'Microwave oven',
+      'Cupboard',
+      'Stove',
+      'Frying (food)',
+    ];
     const matched = kitchenSounds.filter((s) => eventSoundClasses.has(s));
     if (matched.length >= 2 || (matched.length >= 1 && eventSoundClasses.has('Footsteps'))) {
       activityType = 'Kitchen Activity';
@@ -41,7 +56,6 @@ export function evaluateRecentActivities(targetRoom: string): DbActivity | null 
     }
   }
 
-  // Rule 2: Bathroom Hygiene Routine
   if (targetRoom === 'Bathroom') {
     const bathroomSounds = ['Water tap, faucet', 'Toilet flush', 'Shower', 'Bathtub (filling or washing)'];
     const matched = bathroomSounds.filter((s) => eventSoundClasses.has(s));
@@ -51,49 +65,62 @@ export function evaluateRecentActivities(targetRoom: string): DbActivity | null 
     }
   }
 
-  // Rule 3: Room Transition / Movement
-  if (eventSoundClasses.has('Door') || eventSoundClasses.has('Keys jingling') || eventSoundClasses.has('Knock') || eventSoundClasses.has('Sliding door')) {
+  if (
+    eventSoundClasses.has('Door') ||
+    eventSoundClasses.has('Keys jingling') ||
+    eventSoundClasses.has('Knock') ||
+    eventSoundClasses.has('Sliding door')
+  ) {
     if (eventSoundClasses.has('Footsteps') || eventSoundClasses.has('Keys jingling') || eventSoundClasses.has('Door')) {
       activityType = 'Room Transition / Movement';
       description = `Possible movement, door access, or room transition observed in ${targetRoom}.`;
     }
   }
 
-  // Rule 4: Leisure / Media
   if (eventSoundClasses.has('Television') || eventSoundClasses.has('Radio')) {
     activityType = 'Media & Leisure';
     description = `Possible television or radio entertainment activity in ${targetRoom}.`;
   }
 
-  // Rule 5: Unusual Disturbance
-  if (eventSoundClasses.has('Glass breaking') || eventSoundClasses.has('Crying, sobbing') || eventSoundClasses.has('Smoke detector, smoke alarm')) {
+  if (
+    eventSoundClasses.has('Glass breaking') ||
+    eventSoundClasses.has('Crying, sobbing') ||
+    eventSoundClasses.has('Smoke detector, smoke alarm')
+  ) {
     activityType = 'Unusual Ambient Sound Pattern';
     description = `Potential unusual sound cluster detected in ${targetRoom}. Caregiver attention recommended.`;
   }
 
   if (!activityType || !description) return null;
 
-  // Check if an identical activity was already logged within the last 15 minutes to avoid duplicates
-  const existing = db.prepare(`
-    SELECT * FROM activities
-    WHERE activity_type = ? AND room = ?
-    ORDER BY end_time DESC LIMIT 1
-  `).get(activityType, targetRoom) as DbActivity | undefined;
+  const existing = (
+    scopedUserId != null
+      ? db
+          .prepare(
+            `SELECT * FROM activities
+             WHERE user_id = ? AND activity_type = ? AND room = ?
+             ORDER BY end_time DESC LIMIT 1`
+          )
+          .get(scopedUserId, activityType, targetRoom)
+      : db
+          .prepare(
+            `SELECT * FROM activities
+             WHERE user_id IS NULL AND activity_type = ? AND room = ?
+             ORDER BY end_time DESC LIMIT 1`
+          )
+          .get(activityType, targetRoom)
+  ) as DbActivity | undefined;
 
   if (existing) {
     const lastEndMs = new Date(existing.end_time).getTime();
     const currentStartMs = new Date(startTime).getTime();
-    // If overlapping or within 10 minutes, update existing activity
     if (Math.abs(currentStartMs - lastEndMs) < 10 * 60 * 1000) {
-      // Merge related events
       const prevIds: number[] = JSON.parse(existing.related_event_ids || '[]');
       const combinedIds = Array.from(new Set([...prevIds, ...eventIds]));
 
-      db.prepare(`
-        UPDATE activities
-        SET end_time = ?, related_event_ids = ?, confidence = ?
-        WHERE id = ?
-      `).run(endTime, JSON.stringify(combinedIds), avgConfidence, existing.id);
+      db.prepare(
+        `UPDATE activities SET end_time = ?, related_event_ids = ?, confidence = ? WHERE id = ?`
+      ).run(endTime, JSON.stringify(combinedIds), avgConfidence, existing.id);
 
       return {
         ...existing,
@@ -104,13 +131,13 @@ export function evaluateRecentActivities(targetRoom: string): DbActivity | null 
     }
   }
 
-  // Insert new activity
   const insertStmt = db.prepare(`
-    INSERT INTO activities (activity_type, description, room, start_time, end_time, confidence, related_event_ids)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO activities (user_id, activity_type, description, room, start_time, end_time, confidence, related_event_ids)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const result = insertStmt.run(
+    scopedUserId,
     activityType,
     description,
     targetRoom,
@@ -122,6 +149,7 @@ export function evaluateRecentActivities(targetRoom: string): DbActivity | null 
 
   return {
     id: Number(result.lastInsertRowid),
+    user_id: scopedUserId,
     activity_type: activityType,
     description,
     room: targetRoom,
@@ -132,16 +160,31 @@ export function evaluateRecentActivities(targetRoom: string): DbActivity | null 
   };
 }
 
-export function getActivities(limit: number = 30, roomFilter?: string): DbActivity[] {
+export function getActivities(
+  limit: number = 30,
+  roomFilter?: string,
+  userId?: number | null
+): DbActivity[] {
   const db = getDb();
-  let query = `SELECT * FROM activities`;
+  const clauses: string[] = [];
   const params: unknown[] = [];
 
+  if (userId != null) {
+    clauses.push('user_id = ?');
+    params.push(userId);
+  } else {
+    clauses.push('user_id IS NULL');
+  }
+
   if (roomFilter && roomFilter !== 'All Rooms') {
-    query += ` WHERE room = ?`;
+    clauses.push('room = ?');
     params.push(roomFilter);
   }
 
+  let query = `SELECT * FROM activities`;
+  if (clauses.length > 0) {
+    query += ` WHERE ${clauses.join(' AND ')}`;
+  }
   query += ` ORDER BY end_time DESC LIMIT ?`;
   params.push(limit);
 

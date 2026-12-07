@@ -9,6 +9,10 @@ SAMPLE_RATE = 16000          # YAMNet standard 16kHz mono audio
 CHUNK_DURATION = 1.0         # seconds per classification window
 CONFIDENCE_THRESHOLD = 0.40  # Default minimum confidence to accept a detection
 
+UNKNOWN_SOUND_CLASS = "Unknown/Uncertain Sound"
+UNCERTAIN_MIN_RMS = 0.028    # Audible energy floor for emitting Unknown/Uncertain Sound
+TEMPORAL_HYSTERESIS_BONUS = 0.04  # Stability margin to prevent flickering between close classes
+
 # Target AudioSet / YAMNet sound classes relevant to dementia caregiving
 TARGET_CLASSES = [
     # Door / access sounds
@@ -66,6 +70,9 @@ TARGET_CLASSES = [
     # Emergency / impacts
     "Glass breaking",
     "Loud impacts",
+
+    # Low-confidence / ambiguous sounds
+    UNKNOWN_SOUND_CLASS,
 ]
 
 # Explicit AudioSet (yamnet_class_map.csv) -> EchoTrace canonical target class mapping.
@@ -73,6 +80,7 @@ TARGET_CLASSES = [
 AUDIOSET_TO_TARGET = {
     # Door / access
     "Door": "Door",
+    "Slam": "Door",
     "Doorbell": "Doorbell",
     "Ding-dong": "Doorbell",
     "Knock": "Knock",
@@ -85,10 +93,13 @@ AUDIOSET_TO_TARGET = {
     # Kitchen / household
     "Frying (food)": "Frying (food)",
     "Sizzle": "Frying (food)",
+    "Boiling": "Stove",
     "Water tap, faucet": "Water tap, faucet",
     "Sink (filling or washing)": "Water tap, faucet",
+    "Water": "Water tap, faucet",
     "Dishes, pots, and pans": "Dishes, pots, and pans",
     "Cutlery, silverware": "Dishes, pots, and pans",
+    "Clatter": "Dishes, pots, and pans",
     "Microwave oven": "Microwave oven",
     "Blender": "Blender",
 
@@ -96,25 +107,32 @@ AUDIOSET_TO_TARGET = {
     "Walk, footsteps": "Footsteps",
     "Run": "Footsteps",
     "Shuffle": "Footsteps",
+    "Patter": "Footsteps",
     "Squeak": "Squeak",
     "Zipper (clothing)": "Zipper (clothing)",
 
     # Critical / Safety & Emergency
     "Smoke detector, smoke alarm": "Smoke detector, smoke alarm",
     "Fire alarm": "Fire alarm",
+    "Siren": "Fire alarm",
+    "Buzzer": "Fire alarm",
     "Alarm clock": "Alarm clock",
+    "Alarm": "Alarm clock",
     "Telephone": "Telephone",
     "Telephone bell ringing": "Telephone",
     "Ringtone": "Ringtone",
     "Glass": "Glass breaking",
     "Shatter": "Glass breaking",
     "Breaking": "Glass breaking",
+    "Crack": "Glass breaking",
     "Thump, thud": "Loud impacts",
     "Smash, crash": "Loud impacts",
+    "Bang": "Loud impacts",
 
     # TV / media
     "Television": "Television",
     "Radio": "Radio",
+    "Music": "Television",
 
     # Human vocalizations & speech
     "Cough": "Cough",
@@ -124,6 +142,8 @@ AUDIOSET_TO_TARGET = {
     "Crying, sobbing": "Crying, sobbing",
     "Baby cry, infant cry": "Crying, sobbing",
     "Whimper": "Crying, sobbing",
+    "Screaming": "Crying, sobbing",
+    "Wail, moan": "Crying, sobbing",
     "Laughter": "Laughter",
     "Giggle": "Laughter",
     "Chuckle, chortle": "Laughter",
@@ -131,6 +151,7 @@ AUDIOSET_TO_TARGET = {
     "Child speech, kid speaking": "Speech",
     "Narration, monologue": "Speech",
     "Whispering": "Speech",
+    "Chatter": "Speech",
     "Hubbub, speech noise, speech babble": "Speech",
     "Conversation": "Conversation",
 
@@ -154,6 +175,57 @@ SPEECH_CLASSES = {
     "Speech",
     "Conversation",
 }
+
+SOUND_CLASS_CATEGORIES = {
+    "Smoke detector, smoke alarm": "Safety & Emergency",
+    "Fire alarm": "Safety & Emergency",
+    "Alarm clock": "Safety & Emergency",
+    "Telephone": "Safety & Emergency",
+    "Cell phone": "Safety & Emergency",
+    "Ringtone": "Safety & Emergency",
+    "Glass breaking": "Safety & Emergency",
+    "Loud impacts": "Safety & Emergency",
+    "Crying, sobbing": "Safety & Emergency",
+    "Speech": "Speech & Voice",
+    "Conversation": "Speech & Voice",
+    "Cough": "Speech & Voice",
+    "Sneeze": "Speech & Voice",
+    "Snoring": "Speech & Voice",
+    "Laughter": "Speech & Voice",
+    "Door": "Movement & Access",
+    "Doorbell": "Movement & Access",
+    "Knock": "Movement & Access",
+    "Sliding door": "Movement & Access",
+    "Cupboard": "Movement & Access",
+    "Drawer": "Movement & Access",
+    "Keys jingling": "Movement & Access",
+    "Footsteps": "Movement & Access",
+    "Chair": "Movement & Access",
+    "Squeak": "Movement & Access",
+    "Zipper (clothing)": "Movement & Access",
+    "Frying (food)": "Kitchen & Household",
+    "Water tap, faucet": "Kitchen & Household",
+    "Dishes, pots, and pans": "Kitchen & Household",
+    "Microwave oven": "Kitchen & Household",
+    "Blender": "Kitchen & Household",
+    "Coffee maker": "Kitchen & Household",
+    "Stove": "Kitchen & Household",
+    "Vacuum cleaner": "Appliances & Facilities",
+    "Washing machine": "Appliances & Facilities",
+    "Toilet flush": "Appliances & Facilities",
+    "Shower": "Appliances & Facilities",
+    "Bathtub (filling or washing)": "Appliances & Facilities",
+    "Television": "Media & Leisure",
+    "Radio": "Media & Leisure",
+    UNKNOWN_SOUND_CLASS: "Uncertain",
+}
+
+
+def get_sound_category(sound_class: str | None) -> str:
+    if not sound_class:
+        return "Uncertain"
+    return SOUND_CLASS_CATEGORIES.get(sound_class, "Movement & Access")
+
 
 # Category-specific confidence thresholds (when base threshold is at default 0.40)
 CATEGORY_THRESHOLDS = {
